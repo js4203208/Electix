@@ -7,6 +7,13 @@
 (define-constant ERR_ELECTION_ENDED (err u105))
 (define-constant ERR_ELECTION_NOT_ENDED (err u106))
 (define-constant ERR_NOT_REGISTERED (err u107))
+(define-constant ERR_INVALID_DELEGATE (err u108))
+(define-constant ERR_DELEGATE_NOT_REGISTERED (err u109))
+(define-constant ERR_SELF_DELEGATION (err u110))
+(define-constant ERR_CIRCULAR_DELEGATION (err u111))
+(define-constant ERR_DELEGATION_LIMIT_EXCEEDED (err u112))
+(define-constant ERR_DELEGATION_NOT_FOUND (err u113))
+(define-constant ERR_CANNOT_DELEGATE_AFTER_VOTING (err u114))
 
 (define-data-var election-counter uint u0)
 
@@ -49,6 +56,33 @@
 (define-map registered-voters
   { election-id: uint, voter: principal }
   { is-registered: bool }
+)
+
+(define-map delegations
+  { election-id: uint, delegator: principal }
+  {
+    delegate: principal,
+    is-active: bool,
+    delegation-block: uint,
+    delegation-power: uint
+  }
+)
+
+(define-map delegation-chains
+  { election-id: uint, voter: principal }
+  {
+    final-delegate: principal,
+    chain-length: uint,
+    total-power: uint
+  }
+)
+
+(define-map delegate-power
+  { election-id: uint, delegate: principal }
+  {
+    received-power: uint,
+    delegator-count: uint
+  }
 )
 
 (define-public (create-election (title (string-ascii 100)) (description (string-ascii 500)) (duration-blocks uint))
@@ -122,6 +156,126 @@
   )
 )
 
+(define-public (delegate-vote (election-id uint) (delegate principal))
+  (let
+    (
+      (election (unwrap! (map-get? elections { election-id: election-id }) ERR_ELECTION_NOT_FOUND))
+      (delegator-registration (map-get? registered-voters { election-id: election-id, voter: tx-sender }))
+      (delegate-registration (map-get? registered-voters { election-id: election-id, voter: delegate }))
+      (voter-record (map-get? voters { election-id: election-id, voter: tx-sender }))
+      (existing-delegation (map-get? delegations { election-id: election-id, delegator: tx-sender }))
+      (delegation-power u1)
+    )
+    (asserts! (get is-active election) ERR_ELECTION_NOT_ACTIVE)
+    (asserts! (>= stacks-block-height (get start-block election)) ERR_ELECTION_NOT_ACTIVE)
+    (asserts! (< stacks-block-height (get end-block election)) ERR_ELECTION_ENDED)
+    (asserts! (default-to false (get is-registered delegator-registration)) ERR_NOT_REGISTERED)
+    (asserts! (default-to false (get is-registered delegate-registration)) ERR_DELEGATE_NOT_REGISTERED)
+    (asserts! (not (is-eq tx-sender delegate)) ERR_SELF_DELEGATION)
+    (asserts! (not (default-to false (get has-voted voter-record))) ERR_CANNOT_DELEGATE_AFTER_VOTING)
+    (asserts! (not (has-circular-delegation election-id tx-sender delegate)) ERR_CIRCULAR_DELEGATION)
+    
+    (match existing-delegation
+      old-delegation
+      (begin
+        (let
+          (
+            (old-delegate (get delegate old-delegation))
+            (old-power (get delegation-power old-delegation))
+            (old-delegate-power (default-to {received-power: u0, delegator-count: u0} 
+              (map-get? delegate-power { election-id: election-id, delegate: old-delegate })))
+          )
+          (map-set delegate-power
+            { election-id: election-id, delegate: old-delegate }
+            {
+              received-power: (- (get received-power old-delegate-power) old-power),
+              delegator-count: (- (get delegator-count old-delegate-power) u1)
+            }
+          )
+        )
+      )
+      true
+    )
+    
+    (map-set delegations
+      { election-id: election-id, delegator: tx-sender }
+      {
+        delegate: delegate,
+        is-active: true,
+        delegation-block: stacks-block-height,
+        delegation-power: delegation-power
+      }
+    )
+    
+    (let
+      (
+        (delegate-power-record (default-to {received-power: u0, delegator-count: u0} 
+          (map-get? delegate-power { election-id: election-id, delegate: delegate })))
+      )
+      (map-set delegate-power
+        { election-id: election-id, delegate: delegate }
+        {
+          received-power: (+ (get received-power delegate-power-record) delegation-power),
+          delegator-count: (+ (get delegator-count delegate-power-record) u1)
+        }
+      )
+    )
+    
+    (map-set delegation-chains
+      { election-id: election-id, voter: tx-sender }
+      {
+        final-delegate: delegate,
+        chain-length: u1,
+        total-power: delegation-power
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (revoke-delegation (election-id uint))
+  (let
+    (
+      (election (unwrap! (map-get? elections { election-id: election-id }) ERR_ELECTION_NOT_FOUND))
+      (delegation (unwrap! (map-get? delegations { election-id: election-id, delegator: tx-sender }) ERR_DELEGATION_NOT_FOUND))
+      (voter-record (map-get? voters { election-id: election-id, voter: tx-sender }))
+    )
+    (asserts! (get is-active election) ERR_ELECTION_NOT_ACTIVE)
+    (asserts! (< stacks-block-height (get end-block election)) ERR_ELECTION_ENDED)
+    (asserts! (not (default-to false (get has-voted voter-record))) ERR_CANNOT_DELEGATE_AFTER_VOTING)
+    (asserts! (get is-active delegation) ERR_DELEGATION_NOT_FOUND)
+    
+    (let
+      (
+        (delegate (get delegate delegation))
+        (delegation-power (get delegation-power delegation))
+        (delegate-power-record (default-to {received-power: u0, delegator-count: u0} 
+          (map-get? delegate-power { election-id: election-id, delegate: delegate })))
+      )
+      (map-set delegate-power
+        { election-id: election-id, delegate: delegate }
+        {
+          received-power: (- (get received-power delegate-power-record) delegation-power),
+          delegator-count: (- (get delegator-count delegate-power-record) u1)
+        }
+      )
+    )
+    
+    (map-set delegations
+      { election-id: election-id, delegator: tx-sender }
+      {
+        delegate: (get delegate delegation),
+        is-active: false,
+        delegation-block: (get delegation-block delegation),
+        delegation-power: (get delegation-power delegation)
+      }
+    )
+    
+    (map-delete delegation-chains { election-id: election-id, voter: tx-sender })
+    (ok true)
+  )
+)
+
 (define-public (cast-vote (election-id uint) (candidate-id uint))
   (let
     (
@@ -129,6 +283,7 @@
       (voter-record (map-get? voters { election-id: election-id, voter: tx-sender }))
       (candidate (unwrap! (map-get? candidates { election-id: election-id, candidate-id: candidate-id }) ERR_INVALID_CANDIDATE))
       (registration (map-get? registered-voters { election-id: election-id, voter: tx-sender }))
+      (total-voting-power (get-total-voting-power election-id tx-sender))
     )
     (asserts! (get is-active election) ERR_ELECTION_NOT_ACTIVE)
     (asserts! (>= stacks-block-height (get start-block election)) ERR_ELECTION_NOT_ACTIVE)
@@ -150,7 +305,7 @@
       {
         name: (get name candidate),
         description: (get description candidate),
-        vote-count: (+ (get vote-count candidate) u1)
+        vote-count: (+ (get vote-count candidate) total-voting-power)
       }
     )
     
@@ -163,7 +318,7 @@
         end-block: (get end-block election),
         creator: (get creator election),
         is-active: (get is-active election),
-        total-votes: (+ (get total-votes election) u1)
+        total-votes: (+ (get total-votes election) total-voting-power)
       }
     )
     (ok true)
@@ -227,6 +382,77 @@
                (< stacks-block-height (get end-block election)))
     false
   )
+)
+
+(define-private (has-circular-delegation (election-id uint) (delegator principal) (new-delegate principal))
+  (let
+    (
+      (step1 (check-delegation-step election-id new-delegate delegator))
+      (step2 (if step1 true (check-delegation-step election-id (get-next-delegate election-id new-delegate) delegator)))
+      (step3 (if step2 true (check-delegation-step election-id (get-next-delegate election-id (get-next-delegate election-id new-delegate)) delegator)))
+      (step4 (if step3 true (check-delegation-step election-id (get-next-delegate election-id (get-next-delegate election-id (get-next-delegate election-id new-delegate))) delegator)))
+      (step5 (if step4 true (check-delegation-step election-id (get-next-delegate election-id (get-next-delegate election-id (get-next-delegate election-id (get-next-delegate election-id new-delegate)))) delegator)))
+    )
+    (or step1 (or step2 (or step3 (or step4 step5))))
+  )
+)
+
+(define-private (check-delegation-step (election-id uint) (current-delegate principal) (target principal))
+  (is-eq current-delegate target)
+)
+
+(define-private (get-next-delegate (election-id uint) (voter principal))
+  (let
+    (
+      (delegation (map-get? delegations { election-id: election-id, delegator: voter }))
+    )
+    (match delegation
+      del
+      (if (get is-active del)
+        (get delegate del)
+        voter
+      )
+      voter
+    )
+  )
+)
+
+(define-read-only (get-voter-power (election-id uint) (voter principal))
+  (let
+    (
+      (delegation (map-get? delegations { election-id: election-id, delegator: voter }))
+    )
+    (match delegation
+      del
+      (if (get is-active del)
+        u0
+        u1
+      )
+      u1
+    )
+  )
+)
+
+(define-read-only (get-total-voting-power (election-id uint) (voter principal))
+  (let
+    (
+      (base-power (get-voter-power election-id voter))
+      (delegated-power (default-to u0 (get received-power (map-get? delegate-power { election-id: election-id, delegate: voter }))))
+    )
+    (+ base-power delegated-power)
+  )
+)
+
+(define-read-only (get-delegation-info (election-id uint) (delegator principal))
+  (map-get? delegations { election-id: election-id, delegator: delegator })
+)
+
+(define-read-only (get-delegate-power-info (election-id uint) (delegate principal))
+  (map-get? delegate-power { election-id: election-id, delegate: delegate })
+)
+
+(define-read-only (get-delegation-chain-info (election-id uint) (voter principal))
+  (map-get? delegation-chains { election-id: election-id, voter: voter })
 )
 
 (define-read-only (get-election-results (election-id uint))
