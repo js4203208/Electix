@@ -14,6 +14,8 @@
 (define-constant ERR_DELEGATION_LIMIT_EXCEEDED (err u112))
 (define-constant ERR_DELEGATION_NOT_FOUND (err u113))
 (define-constant ERR_CANNOT_DELEGATE_AFTER_VOTING (err u114))
+(define-constant ERR_ANALYTICS_NOT_ENABLED (err u115))
+(define-constant ERR_INVALID_TIME_WINDOW (err u116))
 
 (define-data-var election-counter uint u0)
 
@@ -85,6 +87,48 @@
   }
 )
 
+;; Analytics data maps
+(define-map election-analytics
+  { election-id: uint }
+  {
+    analytics-enabled: bool,
+    first-vote-block: uint,
+    last-vote-block: uint,
+    total-registered-voters: uint,
+    peak-voting-velocity: uint,
+    average-voting-velocity: uint
+  }
+)
+
+(define-map voting-velocity-windows
+  { election-id: uint, window-start: uint }
+  {
+    votes-in-window: uint,
+    window-end: uint,
+    velocity-rate: uint
+  }
+)
+
+(define-map hourly-voting-stats
+  { election-id: uint, hour-block: uint }
+  {
+    votes-count: uint,
+    unique-voters: uint,
+    delegation-count: uint,
+    participation-rate: uint
+  }
+)
+
+(define-map candidate-analytics
+  { election-id: uint, candidate-id: uint }
+  {
+    vote-momentum: uint,
+    peak-support-block: uint,
+    vote-velocity: uint,
+    support-trend: int
+  }
+)
+
 (define-public (create-election (title (string-ascii 100)) (description (string-ascii 500)) (duration-blocks uint))
   (let
     (
@@ -109,6 +153,19 @@
       { count: u0 }
     )
     (var-set election-counter election-id)
+    
+    ;; Initialize analytics for this election
+    (map-set election-analytics
+      { election-id: election-id }
+      {
+        analytics-enabled: true,
+        first-vote-block: u0,
+        last-vote-block: u0,
+        total-registered-voters: u0,
+        peak-voting-velocity: u0,
+        average-voting-velocity: u0
+      }
+    )
     (ok election-id)
   )
 )
@@ -151,6 +208,24 @@
     (map-set registered-voters
       { election-id: election-id, voter: voter }
       { is-registered: true }
+    )
+    
+    ;; Update total registered voters count
+    (let
+      (
+        (analytics (unwrap! (map-get? election-analytics { election-id: election-id }) (ok true)))
+      )
+      (map-set election-analytics
+        { election-id: election-id }
+        {
+          analytics-enabled: (get analytics-enabled analytics),
+          first-vote-block: (get first-vote-block analytics),
+          last-vote-block: (get last-vote-block analytics),
+          total-registered-voters: (+ (get total-registered-voters analytics) u1),
+          peak-voting-velocity: (get peak-voting-velocity analytics),
+          average-voting-velocity: (get average-voting-velocity analytics)
+        }
+      )
     )
     (ok true)
   )
@@ -321,6 +396,9 @@
         total-votes: (+ (get total-votes election) total-voting-power)
       }
     )
+    
+    ;; Update analytics with vote information
+    (update-vote-analytics election-id candidate-id total-voting-power)
     (ok true)
   )
 )
@@ -453,6 +531,256 @@
 
 (define-read-only (get-delegation-chain-info (election-id uint) (voter principal))
   (map-get? delegation-chains { election-id: election-id, voter: voter })
+)
+
+;; Analytics Functions
+(define-private (update-vote-analytics (election-id uint) (candidate-id uint) (voting-power uint))
+  (let
+    (
+      (current-analytics (default-to 
+        {analytics-enabled: true, first-vote-block: u0, last-vote-block: u0, total-registered-voters: u0, peak-voting-velocity: u0, average-voting-velocity: u0}
+        (map-get? election-analytics { election-id: election-id })))
+      (current-block stacks-block-height)
+      (first-vote (get first-vote-block current-analytics))
+      (hour-block (/ current-block u6))
+    )
+    ;; Update main election analytics
+    (map-set election-analytics
+      { election-id: election-id }
+      {
+        analytics-enabled: (get analytics-enabled current-analytics),
+        first-vote-block: (if (is-eq first-vote u0) current-block first-vote),
+        last-vote-block: current-block,
+        total-registered-voters: (get total-registered-voters current-analytics),
+        peak-voting-velocity: (get peak-voting-velocity current-analytics),
+        average-voting-velocity: (calculate-average-velocity election-id)
+      }
+    )
+    
+    ;; Update hourly stats
+    (update-hourly-stats election-id hour-block voting-power)
+    
+    ;; Update candidate analytics
+    (update-candidate-analytics election-id candidate-id voting-power)
+    
+    ;; Update velocity windows
+    (update-velocity-window election-id current-block voting-power)
+    true
+  )
+)
+
+(define-private (update-hourly-stats (election-id uint) (hour-block uint) (voting-power uint))
+  (let
+    (
+      (current-stats (default-to 
+        {votes-count: u0, unique-voters: u0, delegation-count: u0, participation-rate: u0}
+        (map-get? hourly-voting-stats { election-id: election-id, hour-block: hour-block })))
+      (analytics (default-to 
+        {analytics-enabled: true, first-vote-block: u0, last-vote-block: u0, total-registered-voters: u0, peak-voting-velocity: u0, average-voting-velocity: u0}
+        (map-get? election-analytics { election-id: election-id })))
+      (total-registered (get total-registered-voters analytics))
+    )
+    (map-set hourly-voting-stats
+      { election-id: election-id, hour-block: hour-block }
+      {
+        votes-count: (+ (get votes-count current-stats) voting-power),
+        unique-voters: (+ (get unique-voters current-stats) u1),
+        delegation-count: (get delegation-count current-stats),
+        participation-rate: (if (> total-registered u0) 
+                              (/ (* (+ (get unique-voters current-stats) u1) u100) total-registered) 
+                              u0)
+      }
+    )
+    true
+  )
+)
+
+(define-private (update-candidate-analytics (election-id uint) (candidate-id uint) (voting-power uint))
+  (let
+    (
+      (current-analytics (default-to 
+        {vote-momentum: u0, peak-support-block: u0, vote-velocity: u0, support-trend: 0}
+        (map-get? candidate-analytics { election-id: election-id, candidate-id: candidate-id })))
+      (current-block stacks-block-height)
+      (new-momentum (+ (get vote-momentum current-analytics) voting-power))
+    )
+    (map-set candidate-analytics
+      { election-id: election-id, candidate-id: candidate-id }
+      {
+        vote-momentum: new-momentum,
+        peak-support-block: current-block,
+        vote-velocity: (calculate-candidate-velocity election-id candidate-id),
+        support-trend: (calculate-support-trend election-id candidate-id)
+      }
+    )
+    true
+  )
+)
+
+(define-private (update-velocity-window (election-id uint) (current-block uint) (voting-power uint))
+  (let
+    (
+      (window-start (- current-block (mod current-block u50)))
+      (window-end (+ window-start u49))
+      (current-window (default-to 
+        {votes-in-window: u0, window-end: window-end, velocity-rate: u0}
+        (map-get? voting-velocity-windows { election-id: election-id, window-start: window-start })))
+      (new-votes (+ (get votes-in-window current-window) voting-power))
+    )
+    (map-set voting-velocity-windows
+      { election-id: election-id, window-start: window-start }
+      {
+        votes-in-window: new-votes,
+        window-end: window-end,
+        velocity-rate: (/ new-votes u50)
+      }
+    )
+    true
+  )
+)
+
+(define-private (calculate-average-velocity (election-id uint))
+  (let
+    (
+      (analytics (unwrap! (map-get? election-analytics { election-id: election-id }) u0))
+      (first-block (get first-vote-block analytics))
+      (last-block (get last-vote-block analytics))
+      (election-data (unwrap! (map-get? elections { election-id: election-id }) u0))
+      (total-votes (get total-votes election-data))
+    )
+    (if (and (> last-block first-block) (> total-votes u0))
+      (/ total-votes (- last-block first-block))
+      u0)
+  )
+)
+
+(define-private (calculate-candidate-velocity (election-id uint) (candidate-id uint))
+  (let
+    (
+      (candidate (unwrap! (map-get? candidates { election-id: election-id, candidate-id: candidate-id }) u0))
+      (analytics (unwrap! (map-get? election-analytics { election-id: election-id }) u0))
+      (first-block (get first-vote-block analytics))
+      (last-block (get last-vote-block analytics))
+      (vote-count (get vote-count candidate))
+    )
+    (if (and (> last-block first-block) (> vote-count u0))
+      (/ vote-count (- last-block first-block))
+      u0)
+  )
+)
+
+(define-private (calculate-support-trend (election-id uint) (candidate-id uint))
+  (let
+    (
+      (candidate (unwrap! (map-get? candidates { election-id: election-id, candidate-id: candidate-id }) 0))
+      (election-data (unwrap! (map-get? elections { election-id: election-id }) 0))
+      (candidate-votes (get vote-count candidate))
+      (total-votes (get total-votes election-data))
+    )
+    (if (> total-votes u0)
+      (to-int (/ (* candidate-votes u100) total-votes))
+      0)
+  )
+)
+
+;; Public Analytics Functions
+(define-public (enable-analytics (election-id uint))
+  (let
+    (
+      (election (unwrap! (map-get? elections { election-id: election-id }) ERR_ELECTION_NOT_FOUND))
+      (analytics (unwrap! (map-get? election-analytics { election-id: election-id }) ERR_ANALYTICS_NOT_ENABLED))
+    )
+    (asserts! (is-eq (get creator election) tx-sender) ERR_NOT_AUTHORIZED)
+    
+    (map-set election-analytics
+      { election-id: election-id }
+      {
+        analytics-enabled: true,
+        first-vote-block: (get first-vote-block analytics),
+        last-vote-block: (get last-vote-block analytics),
+        total-registered-voters: (get total-registered-voters analytics),
+        peak-voting-velocity: (get peak-voting-velocity analytics),
+        average-voting-velocity: (get average-voting-velocity analytics)
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (disable-analytics (election-id uint))
+  (let
+    (
+      (election (unwrap! (map-get? elections { election-id: election-id }) ERR_ELECTION_NOT_FOUND))
+      (analytics (unwrap! (map-get? election-analytics { election-id: election-id }) ERR_ANALYTICS_NOT_ENABLED))
+    )
+    (asserts! (is-eq (get creator election) tx-sender) ERR_NOT_AUTHORIZED)
+    
+    (map-set election-analytics
+      { election-id: election-id }
+      {
+        analytics-enabled: false,
+        first-vote-block: (get first-vote-block analytics),
+        last-vote-block: (get last-vote-block analytics),
+        total-registered-voters: (get total-registered-voters analytics),
+        peak-voting-velocity: (get peak-voting-velocity analytics),
+        average-voting-velocity: (get average-voting-velocity analytics)
+      }
+    )
+    (ok true)
+  )
+)
+
+;; Analytics Read Functions
+(define-read-only (get-election-analytics (election-id uint))
+  (map-get? election-analytics { election-id: election-id })
+)
+
+(define-read-only (get-voting-velocity-window (election-id uint) (window-start uint))
+  (map-get? voting-velocity-windows { election-id: election-id, window-start: window-start })
+)
+
+(define-read-only (get-hourly-stats (election-id uint) (hour-block uint))
+  (map-get? hourly-voting-stats { election-id: election-id, hour-block: hour-block })
+)
+
+(define-read-only (get-candidate-analytics (election-id uint) (candidate-id uint))
+  (map-get? candidate-analytics { election-id: election-id, candidate-id: candidate-id })
+)
+
+(define-read-only (get-participation-rate (election-id uint))
+  (let
+    (
+      (analytics (unwrap! (map-get? election-analytics { election-id: election-id }) (err "Analytics not found")))
+      (election-data (unwrap! (map-get? elections { election-id: election-id }) (err "Election not found")))
+      (total-registered (get total-registered-voters analytics))
+      (total-votes (get total-votes election-data))
+    )
+    (if (> total-registered u0)
+      (ok (/ (* total-votes u100) total-registered))
+      (ok u0))
+  )
+)
+
+(define-read-only (get-real-time-insights (election-id uint))
+  (let
+    (
+      (analytics (unwrap! (map-get? election-analytics { election-id: election-id }) (err "Analytics not found")))
+      (election-data (unwrap! (map-get? elections { election-id: election-id }) (err "Election not found")))
+      (current-block stacks-block-height)
+      (participation (unwrap-panic (get-participation-rate election-id)))
+    )
+    (ok {
+      analytics-enabled: (get analytics-enabled analytics),
+      current-participation-rate: participation,
+      average-velocity: (get average-voting-velocity analytics),
+      total-votes: (get total-votes election-data),
+      election-progress: (if (and (>= current-block (get start-block election-data)) 
+                                 (< current-block (get end-block election-data)))
+                           (/ (* (- current-block (get start-block election-data)) u100) 
+                              (- (get end-block election-data) (get start-block election-data)))
+                           u0)
+    })
+  )
 )
 
 (define-read-only (get-election-results (election-id uint))
